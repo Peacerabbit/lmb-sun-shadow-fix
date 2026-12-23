@@ -191,6 +191,7 @@ $content = Set-TomlKey $content 'overrides' 'LARP_CSM_LAMBDA'             '"0.78
 $content = Set-TomlKey $content 'overrides' 'LARP_CSM_NO_HALFRES'         '"1"'
 $content = Set-TomlKey $content 'overrides' 'LARP_CSM_RES'                '"3072"'
 $content = Set-TomlKey $content 'overrides' 'LARP_OCCLUSION_AVX512'       '"0"'
+$content = Set-TomlKey $content 'overrides' 'LARP_RR_FIREFLY_CLAMP'       '"2.0"'
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
 [System.IO.File]::WriteAllText($TomlPath, $content, $utf8NoBom)

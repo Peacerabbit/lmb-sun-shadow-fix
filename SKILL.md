@@ -2,11 +2,12 @@
 name: larp-shadow-fix
 description: >-
   Applies and rebuilds the verified ultra-sharp, flicker-free Cascaded Shadow
-  Map (CSM) sun shadow fix for LarpMoreBetter (LMB) + GTA VI (retail build
-  1.0.2.1). Use this skill when the user installs or upgrades to a new
-  LarpMoreBetter build, mentions flickering or low-res/blurry sun shadows,
-  screen-edge shadow drops, or asks to reapply their shadow fix and custom
-  larp-znver5.exe patches.
+  Map (CSM) sun shadow fix AND the live per-pixel Beer RR specular firefly
+  clamp (F10 slider) for LarpMoreBetter (LMB) + GTA VI (retail build 1.0.2.1).
+  Use this skill when the user installs or upgrades to a new LarpMoreBetter
+  build, mentions flickering or low-res/blurry sun shadows, screen-edge shadow
+  drops, white specular sparkles/blotches on wood/metal under Beer RR, or asks
+  to reapply their custom larp-znver5.exe patches.
 ---
 
 # LarpMoreBetter Sharp & Flicker-Free CSM Sun Shadow Fix
@@ -55,6 +56,22 @@ is **never** modified on disk.
    (forcing Cascade 1 to stretch back to `0.05 m` to catch the screen edges).
    Patching those 5 bytes to `xor eax, eax; nop; nop; nop` takes the engine's
    own built-in full-frustum path so Cascade 0 stays razor-sharp edge-to-edge.
+6. **White specular firefly blotches on wood grain & corrugated metal under Beer
+   RR (`rr_raw = true`, DLSS RR Preset F):** In Beer RR's
+   `crates/larp-gpu/src/rrraw/energy.rs`, Karis firefly damping
+   `(w1_0 / w1_m) * (w2_0 / w2_m)` rejects neighbor pixels whenever
+   `abs(rough_n - rough_0) > 0.1` (`max_rough_diff`) or
+   `dot(normal_n, normal_0) < 0.90` (`NORMAL_DOT_MIN`). On high-frequency wood
+   grain (tables, wooden floors, booth edges) and corrugated metal ridges,
+   nearly all neighbors are rejected (`cnt -> 1`), collapsing `w1_0 / w1_m` to
+   `1.0` (0% firefly damping) while `rate_scale` boosts the single raw ray by
+   4×–16×. Adding a **100% per-pixel, exposure-normalized HDR soft-knee clamp**
+   (`ev_luma = (dot(rgb, LUMA) / out_scale) * exp_v`, `knee = ceil * 0.5`,
+   `compressed = knee + (excess * knee) / (excess + knee)`) right before
+   `store_sample()` in `energy.rs`, wired to a live `F10` (`Graphics` tab)
+   slider **`RR Firefly Clamp`** (`LARP_RR_FIREFLY_CLAMP = "2.0"`), eliminates
+   white blotches everywhere with **zero spatial blur** (no camera-motion noise)
+   and **zero dark-floor distortion** (no red/white speckles).
 
 ---
 
@@ -74,22 +91,27 @@ is **never** modified on disk.
 ### Step 1 — Safety Checks
 1. Locate the new LMB directory (e.g. `D:\games\LarpMoreBetter-<version>`).
 2. Confirm `<LMB_DIR>\lmb.toml.running` does **not** exist (never edit
-   `lmb.toml` or replace `bin\larp-znver5.exe` / `bin\larp.exe` while the game is running).
+   `lmb.toml` or replace `bin\larp-znver5.exe` while the game is running).
 3. Back up the stock binary once before replacing it:
    ```powershell
    Copy-Item '<LMB_DIR>\bin\larp-znver5.exe' '<LMB_DIR>\bin\larp-znver5.exe.orig.bak'
    ```
-   *(On non-Zen 5 CPUs, back up and replace `<LMB_DIR>\bin\larp.exe`.)*
+   *(On non-Zen 5 CPUs, check `<LMB_DIR>\bin\` for the active binary name and
+   matching `cpu-variant`.)*
 
 ### Step 2 — Clone / Update Upstream Source & Apply Patch
 1. Check the new LMB release tag/commit (e.g. from `<LMB_DIR>\logs\session.json`
    or GitHub `larp-more-better`).
-2. Clone or update the repo (`larp-more-better`) to the exact tag/commit of the
-   installed LMB build.
-3. Apply the bundled `csm-tuning.patch`:
+2. Clone or update the repo in `C:\Users\dck11\.gemini\antigravity\scratch\larp-more-better`
+   to the exact tag/commit of the installed LMB build.
+3. Apply the two bundled patches stored next to this skill:
+   - `C:\Users\dck11\.gemini\config\skills\larp-shadow-fix\csm-tuning.patch` (CSM sun shadow hooks)
+   - `C:\Users\dck11\.gemini\config\skills\larp-shadow-fix\rr-firefly-clamp.patch` (Beer RR per-pixel soft-knee clamp + live `F10` slider)
    ```powershell
-   git -C <LMB_SRC> apply --check <PATH_TO>\csm-tuning.patch
-   git -C <LMB_SRC> apply <PATH_TO>\csm-tuning.patch
+   git -C C:\Users\dck11\.gemini\antigravity\scratch\larp-more-better apply --check C:\Users\dck11\.gemini\config\skills\larp-shadow-fix\csm-tuning.patch
+   git -C C:\Users\dck11\.gemini\antigravity\scratch\larp-more-better apply C:\Users\dck11\.gemini\config\skills\larp-shadow-fix\csm-tuning.patch
+   git -C C:\Users\dck11\.gemini\antigravity\scratch\larp-more-better apply --check C:\Users\dck11\.gemini\config\skills\larp-shadow-fix\rr-firefly-clamp.patch
+   git -C C:\Users\dck11\.gemini\antigravity\scratch\larp-more-better apply C:\Users\dck11\.gemini\config\skills\larp-shadow-fix\rr-firefly-clamp.patch
    ```
    - If upstream refactored `apps/larp/src/hooks.rs` or `apps/larp/src/run.rs`
      and `git apply` conflicts, manually add `pub fn csm_tuning(blake3_hex: &str, base: usize)`
@@ -101,20 +123,18 @@ is **never** modified on disk.
      GTA VI itself received a title update, re-verify the 4 RVAs/signatures
      before enabling.)
 
-### Step 3 — Compile the Patched Binaries
+### Step 3 — Compile the Patched Zen 5 Binary
 Run inside the VS 2022 Build Tools x64 environment (`vcvars64.bat`) with
 `cargo +stable`:
-- **AMD Zen 5 (`larp-znver5.exe`):**
+- **Fast release build (~1–2 min, great for testing):**
   ```cmd
-  cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" && cd /d <LMB_SRC> && set RUSTFLAGS=-C target-cpu=znver5 && cargo +stable test --locked -p larp csm_env_parsers_validate_bounds && cargo +stable build --profile release --locked --target x86_64-pc-windows-msvc -p larp && target\x86_64-pc-windows-msvc\release\larp.exe cpu-variant"
-  ```
-- **Universal x86-64 (`larp.exe`, Intel & AMD Ryzen 1000–7000):**
-  ```cmd
-  cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" && cd /d <LMB_SRC> && set RUSTFLAGS= && cargo +stable build --profile release --locked -p larp"
+  cmd /c "call `"C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat`" && cd /d C:\Users\dck11\.gemini\antigravity\scratch\larp-more-better && set RUSTFLAGS=-C target-cpu=znver5 && cargo +stable test --offline --locked -p larp csm_env_parsers_validate_bounds && cargo +stable test --offline --locked -p larp-ingame-ui && cargo +stable test --offline --locked -p larp-gpu --lib rrraw_energy_firefly_clamp_parses_and_compiles && cargo +stable build --offline --profile release --locked --target x86_64-pc-windows-msvc -p larp && target\x86_64-pc-windows-msvc\release\larp.exe cpu-variant"
   ```
 - **Optional final Fat-LTO build (maximum perf, slower link):**
-  Replace `--profile release` with `--profile release-znver5`.
-- Copy the built executables over `<LMB_DIR>\bin\larp-znver5.exe` and `<LMB_DIR>\bin\larp.exe`.
+  Replace `--profile release` with `--profile release-znver5` (output at
+  `target\x86_64-pc-windows-msvc\release-znver5\larp.exe`).
+- Confirm `larp.exe cpu-variant` prints `znver5`.
+- Copy the built `larp.exe` over `<LMB_DIR>\bin\larp-znver5.exe`.
 
 ### Step 4 — Configure `lmb.toml`
 Ensure these exact settings in `<LMB_DIR>\lmb.toml` (preserve the user's
@@ -141,6 +161,7 @@ display/HDR/RenoDX/DLSS/controls/addons settings):
   LARP_CSM_NO_HALFRES = "1"
   LARP_CSM_RES = "3072"
   LARP_OCCLUSION_AVX512 = "0"
+  LARP_RR_FIREFLY_CLAMP = "2.0"
   ```
 
 ### Step 5 — Verify After Launch
@@ -155,7 +176,10 @@ And once in-game:
 ```text
 hook: CSM cascade splits updated ... c0=10.335 ...
 hook: CSM dynamic shadow throttling suppressed (locked tier=4, enabled=0, full-res)
+Beer RR: specular firefly clamp active (LARP_RR_FIREFLY_CLAMP) firefly_clamp=2.0
 ```
+The `RR Firefly Clamp` slider is also live-adjustable at any time in the `F10`
+overlay (`Graphics` tab, bottom).
 
 ---
 
@@ -166,7 +190,17 @@ hook: CSM dynamic shadow throttling suppressed (locked tier=4, enabled=0, full-r
     `"3584"` (extra sharp, still below 16384 ceiling).
   - `LARP_CSM_LAMBDA`: `"0.72"` (~14.5 m C0), `"0.78"` (~10.3–11.5 m C0,
     recommended), `"0.84"` (~8.5 m C0, higher near texel density).
+  - `LARP_RR_FIREFLY_CLAMP`: `"2.0"` (verified sweet spot — clears white wood
+    & corrugated metal blotches completely with zero motion noise or floor
+    artifacts); live-tunable in `F10` (`Off`, `32.0`..`0.15`).
 - **Do NOT use:**
+  - Spatial 3×3 RGB blurring or `top3` hard-clamping in `rrraw/energy.rs`:
+    spatial blurring breaks DLSS RR's uncorrelated 1-spp white-noise assumption
+    (noisy camera motion everywhere), and hard `top3` clamping causes red/white
+    speckles on dark floors.
+  - Remapping roughness in `rrdecode.rs` (`pow(rough, x)`): only alters DLSS RR's
+    metadata guide, not `InColor`, so it has zero effect on Beer RR wood blotches.
+  - `LARP_DLSS_RR_MASK = "off"`: no effect on Beer RR wood/metal blotches.
   - `rt_directional_shadows = "ultra"`: 1-spp binary leaf alpha testing forces
     an inherent tradeoff between 1-pixel polka-dot pinpricks and cloudy/smeared
     denoiser blobs (even with custom `LARP_SUN_PENUMBRA`/`BLUR` shader edits).

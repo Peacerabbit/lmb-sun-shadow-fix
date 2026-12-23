@@ -1,0 +1,327 @@
+diff --git a/crates/larp-gpu/src/rrraw.rs b/crates/larp-gpu/src/rrraw.rs
+index 8e94c66..517e006 100644
+--- a/crates/larp-gpu/src/rrraw.rs
++++ b/crates/larp-gpu/src/rrraw.rs
+@@ -6,6 +6,7 @@ pub(crate) mod indirect;
+ pub(crate) mod layers;
+ pub mod state;
+ 
++pub use energy::{firefly_clamp, set_firefly_clamp};
+ pub use state::{ArmReport, TitleMode, arm, armed, frame_token, issue_token, requested, wanted};
+ 
+ use crate::descriptor::View;
+diff --git a/crates/larp-gpu/src/rrraw/energy.rs b/crates/larp-gpu/src/rrraw/energy.rs
+index 6e8a1c6..209162a 100644
+--- a/crates/larp-gpu/src/rrraw/energy.rs
++++ b/crates/larp-gpu/src/rrraw/energy.rs
+@@ -1,4 +1,5 @@
+-use std::sync::{Arc, Mutex, OnceLock};
++use std::sync::atomic::{AtomicU32, Ordering};
++use std::sync::{Arc, Mutex, Once, OnceLock};
+ 
+ use windows::Win32::Graphics::Direct3D12::*;
+ use windows::Win32::Graphics::Dxgi::Common::*;
+@@ -41,9 +42,56 @@ pub(crate) struct PackedTarget<'a> {
+     pub format: DXGI_FORMAT,
+ }
+ 
+-const ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
++const ROOT: &str = "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=2))";
+ 
+-const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=12, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
++const COUNTS_ROOT: &str = "RootConstants(num32BitConstants=13, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=3))";
++
++static FIREFLY_CLAMP_BITS: AtomicU32 = AtomicU32::new(0.0f32.to_bits());
++static FIREFLY_CLAMP_INIT: Once = Once::new();
++
++pub(crate) fn parse_firefly_clamp(raw: Option<&str>) -> f32 {
++    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
++        return 0.0;
++    };
++    if matches!(text.to_ascii_lowercase().as_str(), "off" | "default" | "none" | "0" | "0.0") {
++        return 0.0;
++    }
++    match text.parse::<f32>() {
++        Ok(v) if v.is_finite() && (0.10..=64.0).contains(&v) => v,
++        _ => {
++            tracing::warn!("LARP_RR_FIREFLY_CLAMP={text}: expected Off or float in 0.10..=64.0; keeping Off");
++            0.0
++        }
++    }
++}
++
++fn ensure_firefly_clamp_init() {
++    FIREFLY_CLAMP_INIT.call_once(|| {
++        let ceil = parse_firefly_clamp(std::env::var("LARP_RR_FIREFLY_CLAMP").ok().as_deref());
++        FIREFLY_CLAMP_BITS.store(ceil.to_bits(), Ordering::Relaxed);
++        if ceil > 0.0 {
++            tracing::info!(firefly_clamp = ceil, "Beer RR: specular firefly clamp active (LARP_RR_FIREFLY_CLAMP)");
++        }
++    });
++}
++
++/// Returns the live Beer RR per-pixel HDR firefly clamp ceiling in exposure-normalized luma (`0.0` = Off).
++pub fn firefly_clamp() -> f32 {
++    ensure_firefly_clamp_init();
++    f32::from_bits(FIREFLY_CLAMP_BITS.load(Ordering::Relaxed))
++}
++
++/// Live-updates the Beer RR per-pixel HDR firefly clamp ceiling (`0.0` = Off; applies next frame).
++pub fn set_firefly_clamp(ceil: f32) {
++    ensure_firefly_clamp_init();
++    let clamped = if ceil.is_finite() && ceil > 0.0 {
++        ceil.clamp(0.10, 64.0)
++    } else {
++        0.0
++    };
++    FIREFLY_CLAMP_BITS.store(clamped.to_bits(), Ordering::Relaxed);
++    tracing::info!(firefly_clamp = clamped, "Beer RR: specular firefly clamp updated live");
++}
+ 
+ pub(super) const PACKING: &str = r#"
+ uint pack_title_rgb9e5(float3 color) {
+@@ -130,7 +178,7 @@ pub(crate) struct Plan<'a> {
+     slot: DescriptorSlot,
+     reads: [ReadView<'a>; 6],
+     writes: [WriteView<'a>; 2],
+-    words: [u32; 12],
++    words: [u32; 13],
+     groups: [u32; 2],
+     counts: Option<(u64, WordBuffers)>,
+ }
+@@ -227,7 +275,7 @@ fn bindings<'a>(
+     targets: [PackedTarget<'a>; 2],
+     extent: [u32; 2],
+     settings: Params<'a>,
+-) -> Result<([ReadView<'a>; 6], [WriteView<'a>; 2], [u32; 12]), &'static str> {
++) -> Result<([ReadView<'a>; 6], [WriteView<'a>; 2], [u32; 13]), &'static str> {
+     let blend = settings.force_unit_factor;
+     if !(0.0..=1.0).contains(&blend) {
+         return Err("raw reflection unit-factor blend must be finite and in 0.0..=1.0");
+@@ -280,6 +328,7 @@ fn bindings<'a>(
+         extent[0],
+         extent[1],
+         u32::from(half),
++        firefly_clamp().to_bits(),
+     ];
+     Ok((reads, outputs, words))
+ }
+@@ -1033,6 +1082,7 @@ cbuffer Set : register(b0) {
+     uint width;
+     uint height;
+     uint half_rays;
++    float firefly_ceil;
+ };
+ Texture2D<float4> samples : register(t0);
+ Texture2D<uint> rays : register(t1);
+@@ -1090,6 +1140,19 @@ float blend_factor(float factor) {
+ }
+ #endif
+ 
++float3 clamp_firefly(float3 rgb, float ceil_ev, float out_scale, float exp_v, bool valid_params) {
++    if (!(ceil_ev > 0.0) || !valid_params)
++        return rgb;
++    float ev_luma = (dot(rgb, LUMA) / out_scale) * exp_v;
++    float knee = ceil_ev * 0.5;
++    if (isfinite(ev_luma) && ev_luma > knee) {
++        float excess = ev_luma - knee;
++        float compressed = knee + (excess * knee) / (excess + knee);
++        rgb *= (compressed / ev_luma);
++    }
++    return rgb;
++}
++
+ void store_sample(uint2 p, float3 rgb) {
+     rgb.r = (flags & 16u) != 0u ? rgb.r * tint_scale(flags) : rgb.r;
+     uint word = pack_title_rgb9e5(rgb);
+@@ -1205,7 +1268,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
+ #endif
+                 raw = (isfinite(raw) ? max(raw, 0.0) : 0.0) * scale;
+             }
+-            store_sample(dtid.xy, filled ? 0.0 : raw);
++            store_sample(dtid.xy, filled ? 0.0 : clamp_firefly(raw, firefly_ceil, out_scale, exp_v, valid_params));
+         }
+         return;
+     }
+@@ -1267,7 +1330,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
+     uint wy = gtid.y + 4u;
+     float2 yr0 = tile_yr[ly * 32u + lx];
+     if (!valid_roughness) {
+-        store_sample(dtid.xy, filled ? 0.0 : own_rgb);
++        store_sample(dtid.xy, filled ? 0.0 : clamp_firefly(own_rgb, firefly_ceil, out_scale, exp_v, valid_params));
+         return;
+     }
+ 
+@@ -1305,7 +1368,7 @@ void main(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint3 dtid : SV
+     factor = blend_factor(factor);
+ #endif
+     float3 weighted = isfinite(own_rgb) ? max(own_rgb, 0.0) : 0.0;
+-    store_sample(dtid.xy, weighted * factor);
++    store_sample(dtid.xy, clamp_firefly(weighted * factor, firefly_ceil, out_scale, exp_v, valid_params));
+ }
+ "#;
+ 
+@@ -2233,6 +2296,21 @@ void main(uint3 id : SV_DispatchThreadID) {
+         );
+     }
+ 
++    #[test]
++    fn rrraw_energy_firefly_clamp_parses_and_compiles() {
++        assert_eq!(parse_firefly_clamp(None), 0.0);
++        assert_eq!(parse_firefly_clamp(Some("Off")), 0.0);
++        assert_eq!(parse_firefly_clamp(Some("0")), 0.0);
++        assert!((parse_firefly_clamp(Some("4.0")) - 4.0).abs() < 1e-6);
++        assert!((parse_firefly_clamp(Some("0.25")) - 0.25).abs() < 1e-6);
++        assert_eq!(parse_firefly_clamp(Some("999.0")), 0.0);
++        assert_eq!(parse_firefly_clamp(Some("bogus")), 0.0);
++        let text = format!("#define RS \"{ROOT}\"\n{PACKING}\n{SOURCE}");
++        let code = crate::host::compile(&text, s!("main"), s!("cs_5_1"))
++            .expect("energy.rs HLSL with firefly_ceil compiles");
++        assert!(!code.is_empty());
++    }
++
+     #[test]
+     fn rrraw_opaque_material_uses_title_low_x() {
+         let mut f = Fixture::new();
+diff --git a/crates/larp-hle/src/settings/overlay.rs b/crates/larp-hle/src/settings/overlay.rs
+index b3aae2f..561138a 100644
+--- a/crates/larp-hle/src/settings/overlay.rs
++++ b/crates/larp-hle/src/settings/overlay.rs
+@@ -174,6 +174,15 @@ fn link(id: SettingId) -> Link {
+         SettingId::HdrBrightness => Link::Kept {
+             key: HDR_BRIGHTNESS, var: Some("LARP_HDR_BRIGHTNESS"), values: &HDR_BRIGHTNESS_STEPS, takes: Takes::Now,
+         },
++        SettingId::RrFireflyClamp => Link::Kept {
++            key: "rr_firefly_clamp",
++            var: None,
++            values: &[
++                "Off", "32.0", "16.0", "12.0", "8.0", "6.0", "4.0", "3.0", "2.0", "1.5", "1.0",
++                "0.75", "0.50", "0.35", "0.25", "0.15",
++            ],
++            takes: Takes::Now,
++        },
+         SettingId::SharpenMode => Link::Kept {
+             key: "sharpen_mode", var: Some("LARP_SHARPEN_MODE"), values: &SHARPEN_MODES, takes: Takes::Now,
+         },
+@@ -767,6 +776,14 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
+                 SettingId::HdrBrightness => {
+                     larp_gpu::tonemap::set_brightness(kept.parse().map_err(|_| HostError::Rejected)?);
+                 }
++                SettingId::RrFireflyClamp => {
++                    let val = if *kept == "Off" {
++                        0.0
++                    } else {
++                        kept.parse().map_err(|_| HostError::Rejected)?
++                    };
++                    larp_gpu::rrraw::set_firefly_clamp(val);
++                }
+                 SettingId::SharpenMode => {
+                     larp_gpu::sharpen::set_mode(sharpen_mode(v).ok_or(HostError::Rejected)?)
+                 }
+@@ -944,6 +961,24 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
+         Link::Session => Some(u16::from(s.store.raw_tweaks)),
+         Link::Template => Some(shown_template(s)),
+         Link::Kept { key, var, values, .. } => {
++            if id == SettingId::RrFireflyClamp {
++                let cur = larp_gpu::rrraw::firefly_clamp();
++                if cur <= 0.0 {
++                    return Some(0);
++                }
++                let mut best_idx = 1usize;
++                let mut best_err = f32::INFINITY;
++                for (i, &opt) in values.iter().enumerate().skip(1) {
++                    if let Ok(v) = opt.parse::<f32>() {
++                        let err = (v - cur).abs();
++                        if err < best_err {
++                            best_err = err;
++                            best_idx = i;
++                        }
++                    }
++                }
++                return Some(best_idx as u16);
++            }
+             if !s.store.edited.contains(key) && let Some(v) = s.store.startup_switches.as_ref().and_then(|boot| boot.choice(id)) {
+                 return Some(v);
+             }
+@@ -1289,6 +1324,14 @@ fn stage_lmb_persist(
+     let picks: Vec<usize> = match link(id) {
+         Link::Kept { key, values, .. } => {
+             let kept = values.get(usize::from(v)).ok_or(HostError::Rejected)?;
++            if id == SettingId::RrFireflyClamp {
++                let value = (*kept != "Off").then(|| core::LmbValue::from(*kept));
++                return Ok(Some(PendingLmbEdit::Canonical {
++                    section: "overrides",
++                    key: "LARP_RR_FIREFLY_CLAMP",
++                    value,
++                }));
++            }
+             let to = (!kept.is_empty()).then_some(*kept);
+             store::set_cached_value(s, key, to);
+             return Ok(Some(PendingLmbEdit::MenuValue { key, value: to }));
+diff --git a/crates/larp-ingame-ui/src/canon.rs b/crates/larp-ingame-ui/src/canon.rs
+index 0e81da0..fe6ce45 100644
+--- a/crates/larp-ingame-ui/src/canon.rs
++++ b/crates/larp-ingame-ui/src/canon.rs
+@@ -187,12 +187,13 @@ mod tests {
+     use crate::settings::{PRESET_CHOICES, Rows, SettingId, Tab, When};
+ 
+     const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 0] = [];
+-    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 5] = [
++    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 6] = [
+         SettingId::LookSensitivity,
+         SettingId::InvertY,
+         SettingId::WheelInvert,
+         SettingId::VehicleAutoCenter,
+         SettingId::RawTweaks,
++        SettingId::RrFireflyClamp,
+     ];
+ 
+     fn takes(when: Core) -> When {
+diff --git a/crates/larp-ingame-ui/src/settings.rs b/crates/larp-ingame-ui/src/settings.rs
+index 4c15e1d..c2bce5c 100644
+--- a/crates/larp-ingame-ui/src/settings.rs
++++ b/crates/larp-ingame-ui/src/settings.rs
+@@ -281,9 +281,10 @@ pub enum SettingId {
+     HdrGradeHueCorrection,
+     HdrRenodxUpgrade,
+     MotionBlurScale,
++    RrFireflyClamp,
+ }
+ 
+-pub const SETTING_COUNT: usize = 203;
++pub const SETTING_COUNT: usize = 204;
+ 
+ impl SettingId {
+     pub const ALL: [SettingId; SETTING_COUNT] = [
+@@ -490,6 +491,7 @@ impl SettingId {
+         SettingId::HdrGradeHueCorrection,
+         SettingId::HdrRenodxUpgrade,
+         SettingId::MotionBlurScale,
++        SettingId::RrFireflyClamp,
+     ];
+ 
+     pub const fn index(self) -> usize {
+@@ -2993,6 +2995,23 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
+             "Changes apply straight away.",
+         ],
+     },
++    SettingSpec {
++        id: SettingId::RrFireflyClamp,
++        label: "RR Firefly Clamp",
++        home: Tab::Graphics,
++        advanced: false,
++        when: When::Now,
++        control: Control::Slider,
++        options: &[
++            "Off", "32.0", "16.0", "12.0", "8.0", "6.0", "4.0", "3.0", "2.0", "1.5", "1.0",
++            "0.75", "0.50", "0.35", "0.25", "0.15",
++        ],
++        default: 0,
++        blurb: [
++            "Per-pixel HDR soft-knee ceiling on Beer RR reflections.",
++            "Tames wood/metal white spikes without blur; live.",
++        ],
++    },
+ ];
+ 
+ /// Returns `Some(reason)` when a row does not apply to the currently active upscaler
