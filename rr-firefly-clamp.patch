@@ -183,11 +183,96 @@ index 6e8a1c6..209162a 100644
      #[test]
      fn rrraw_opaque_material_uses_title_low_x() {
          let mut f = Fixture::new();
+diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
+index fc0f894..6ee3f00 100644
+--- a/crates/larp-hle/src/settings.rs
++++ b/crates/larp-hle/src/settings.rs
+@@ -39,7 +39,10 @@ use larp_game::hooks::SettingsManager;
+ use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
+ 
+ pub use store::{first_person_key, is_open};
+-pub use overlay::{OverlaySettings, overlay_boot};
++pub use overlay::{
++    OverlaySettings, csm_lambda, local_bubble_scale, overlay_boot, set_csm_lambda,
++    set_local_bubble_scale,
++};
+ 
+ pub(crate) fn overlay_ready() -> bool {
+     state().is_some()
 diff --git a/crates/larp-hle/src/settings/overlay.rs b/crates/larp-hle/src/settings/overlay.rs
-index b3aae2f..561138a 100644
+index b3aae2f..2ed62d3 100644
 --- a/crates/larp-hle/src/settings/overlay.rs
 +++ b/crates/larp-hle/src/settings/overlay.rs
-@@ -174,6 +174,15 @@ fn link(id: SettingId) -> Link {
+@@ -1,3 +1,6 @@
++use std::sync::OnceLock;
++use std::sync::atomic::{AtomicU32, Ordering};
++
+ use larp_game::settings::When;
+ use larp_ingame_ui::settings::value;
+ use larp_ingame_ui::{BundleNotice, DisplayInfo, HostError, OverlayHost, SettingId, Settings, ToastKind, When as Takes};
+@@ -38,6 +41,61 @@ const LATENCY_TOKENS: [&str; 4] = ["off", "reflex", "reflex_boost", "frame_warp"
+ const UPSCALERS: [&str; 6] = ["dlss", "fsr", "xess", "off", "dlss-rr", "dittosr"];
+ const DLSS: &str = "dlss";
+ const DLSS_RR: &str = "dlss-rr";
++
++static LOCAL_BUBBLE_SCALE: OnceLock<AtomicU32> = OnceLock::new();
++static CSM_LAMBDA: OnceLock<AtomicU32> = OnceLock::new();
++
++fn local_bubble_cell() -> &'static AtomicU32 {
++    LOCAL_BUBBLE_SCALE.get_or_init(|| {
++        let initial = std::env::var("LARP_LOCAL_BUBBLE_SCALE")
++            .ok()
++            .and_then(|s| s.trim().parse::<f32>().ok())
++            .filter(|&v| v.is_finite() && (1.0..=6.0).contains(&v))
++            .unwrap_or(0.0);
++        AtomicU32::new(initial.to_bits())
++    })
++}
++
++/// Live local-shadow bubble radius scale (`0.0` = stock, `1.0..=6.0` = active multiplier).
++pub fn local_bubble_scale() -> f32 {
++    f32::from_bits(local_bubble_cell().load(Ordering::Relaxed))
++}
++
++/// Updates the live local-shadow bubble radius scale (`0.0` = stock, `1.0..=6.0`).
++pub fn set_local_bubble_scale(scale: f32) {
++    let clamped = if scale.is_finite() && scale > 1.0 {
++        scale.clamp(1.0, 6.0)
++    } else {
++        0.0
++    };
++    local_bubble_cell().store(clamped.to_bits(), Ordering::Relaxed);
++}
++
++fn csm_lambda_cell() -> &'static AtomicU32 {
++    CSM_LAMBDA.get_or_init(|| {
++        let initial = std::env::var("LARP_CSM_LAMBDA")
++            .ok()
++            .and_then(|s| s.trim().parse::<f32>().ok())
++            .filter(|&v| v.is_finite() && (0.10..=0.99).contains(&v))
++            .unwrap_or(0.0);
++        AtomicU32::new(initial.to_bits())
++    })
++}
++
++/// Live CSM PSSM lambda override (`0.0` = stock, `0.10..=0.99` = active lambda).
++pub fn csm_lambda() -> f32 {
++    f32::from_bits(csm_lambda_cell().load(Ordering::Relaxed))
++}
++
++/// Updates the live CSM PSSM lambda override (`0.0` = stock, `0.10..=0.99`).
++pub fn set_csm_lambda(lambda: f32) {
++    let clamped = if lambda.is_finite() && (0.10..=0.99).contains(&lambda) {
++        lambda
++    } else {
++        0.0
++    };
++    csm_lambda_cell().store(clamped.to_bits(), Ordering::Relaxed);
++}
+ const UPSCALER: &str = "upscaler";
+ const PAD_CHORD: &str = "overlay_pad_chord";
+ const DLSS_PRESET: &str = "dlss_preset";
+@@ -174,6 +232,33 @@ fn link(id: SettingId) -> Link {
          SettingId::HdrBrightness => Link::Kept {
              key: HDR_BRIGHTNESS, var: Some("LARP_HDR_BRIGHTNESS"), values: &HDR_BRIGHTNESS_STEPS, takes: Takes::Now,
          },
@@ -200,10 +285,28 @@ index b3aae2f..561138a 100644
 +            ],
 +            takes: Takes::Now,
 +        },
++        SettingId::LocalBubbleScale => Link::Kept {
++            key: "local_bubble_scale",
++            var: None,
++            values: &[
++                "Off", "1.25", "1.50", "1.75", "2.00", "2.25", "2.50", "2.75", "3.00", "3.50",
++                "4.00", "4.50", "5.00", "5.50", "6.00",
++            ],
++            takes: Takes::Now,
++        },
++        SettingId::CsmLambda => Link::Kept {
++            key: "csm_lambda",
++            var: None,
++            values: &[
++                "Stock", "0.95", "0.90", "0.86", "0.82", "0.78", "0.74", "0.70", "0.65", "0.60",
++                "0.55", "0.50",
++            ],
++            takes: Takes::Now,
++        },
          SettingId::SharpenMode => Link::Kept {
              key: "sharpen_mode", var: Some("LARP_SHARPEN_MODE"), values: &SHARPEN_MODES, takes: Takes::Now,
          },
-@@ -767,6 +776,14 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
+@@ -767,6 +852,30 @@ pub(super) fn apply(s: &mut State, id: SettingId, v: u16) -> Result<Takes, HostE
                  SettingId::HdrBrightness => {
                      larp_gpu::tonemap::set_brightness(kept.parse().map_err(|_| HostError::Rejected)?);
                  }
@@ -215,15 +318,39 @@ index b3aae2f..561138a 100644
 +                    };
 +                    larp_gpu::rrraw::set_firefly_clamp(val);
 +                }
++                SettingId::LocalBubbleScale => {
++                    let val = if *kept == "Off" {
++                        0.0
++                    } else {
++                        kept.parse().map_err(|_| HostError::Rejected)?
++                    };
++                    set_local_bubble_scale(val);
++                }
++                SettingId::CsmLambda => {
++                    let val = if *kept == "Stock" {
++                        0.0
++                    } else {
++                        kept.parse().map_err(|_| HostError::Rejected)?
++                    };
++                    set_csm_lambda(val);
++                }
                  SettingId::SharpenMode => {
                      larp_gpu::sharpen::set_mode(sharpen_mode(v).ok_or(HostError::Rejected)?)
                  }
-@@ -944,6 +961,24 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
+@@ -944,6 +1053,32 @@ pub(super) fn shown(s: &State, id: SettingId) -> Option<u16> {
          Link::Session => Some(u16::from(s.store.raw_tweaks)),
          Link::Template => Some(shown_template(s)),
          Link::Kept { key, var, values, .. } => {
-+            if id == SettingId::RrFireflyClamp {
-+                let cur = larp_gpu::rrraw::firefly_clamp();
++            if id == SettingId::RrFireflyClamp
++                || id == SettingId::LocalBubbleScale
++                || id == SettingId::CsmLambda
++            {
++                let cur = match id {
++                    SettingId::RrFireflyClamp => larp_gpu::rrraw::firefly_clamp(),
++                    SettingId::LocalBubbleScale => local_bubble_scale(),
++                    SettingId::CsmLambda => csm_lambda(),
++                    _ => 0.0,
++                };
 +                if cur <= 0.0 {
 +                    return Some(0);
 +                }
@@ -243,7 +370,7 @@ index b3aae2f..561138a 100644
              if !s.store.edited.contains(key) && let Some(v) = s.store.startup_switches.as_ref().and_then(|boot| boot.choice(id)) {
                  return Some(v);
              }
-@@ -1289,6 +1324,14 @@ fn stage_lmb_persist(
+@@ -1289,6 +1424,30 @@ fn stage_lmb_persist(
      let picks: Vec<usize> = match link(id) {
          Link::Kept { key, values, .. } => {
              let kept = values.get(usize::from(v)).ok_or(HostError::Rejected)?;
@@ -255,53 +382,75 @@ index b3aae2f..561138a 100644
 +                    value,
 +                }));
 +            }
++            if id == SettingId::LocalBubbleScale {
++                let value = (*kept != "Off").then(|| core::LmbValue::from(*kept));
++                return Ok(Some(PendingLmbEdit::Canonical {
++                    section: "overrides",
++                    key: "LARP_LOCAL_BUBBLE_SCALE",
++                    value,
++                }));
++            }
++            if id == SettingId::CsmLambda {
++                let value = (*kept != "Stock").then(|| core::LmbValue::from(*kept));
++                return Ok(Some(PendingLmbEdit::Canonical {
++                    section: "overrides",
++                    key: "LARP_CSM_LAMBDA",
++                    value,
++                }));
++            }
              let to = (!kept.is_empty()).then_some(*kept);
              store::set_cached_value(s, key, to);
              return Ok(Some(PendingLmbEdit::MenuValue { key, value: to }));
 diff --git a/crates/larp-ingame-ui/src/canon.rs b/crates/larp-ingame-ui/src/canon.rs
-index 0e81da0..fe6ce45 100644
+index 0e81da0..0cba41a 100644
 --- a/crates/larp-ingame-ui/src/canon.rs
 +++ b/crates/larp-ingame-ui/src/canon.rs
-@@ -187,12 +187,13 @@ mod tests {
+@@ -187,12 +187,15 @@ mod tests {
      use crate::settings::{PRESET_CHOICES, Rows, SettingId, Tab, When};
  
      const NOT_A_ROW_OF_ITS_OWN: [(&str, &str); 0] = [];
 -    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 5] = [
-+    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 6] = [
++    const ROWS_OUTSIDE_LMB_CANON: [SettingId; 8] = [
          SettingId::LookSensitivity,
          SettingId::InvertY,
          SettingId::WheelInvert,
          SettingId::VehicleAutoCenter,
          SettingId::RawTweaks,
 +        SettingId::RrFireflyClamp,
++        SettingId::LocalBubbleScale,
++        SettingId::CsmLambda,
      ];
  
      fn takes(when: Core) -> When {
 diff --git a/crates/larp-ingame-ui/src/settings.rs b/crates/larp-ingame-ui/src/settings.rs
-index 4c15e1d..c2bce5c 100644
+index 4c15e1d..ef1b2cf 100644
 --- a/crates/larp-ingame-ui/src/settings.rs
 +++ b/crates/larp-ingame-ui/src/settings.rs
-@@ -281,9 +281,10 @@ pub enum SettingId {
+@@ -281,9 +281,12 @@ pub enum SettingId {
      HdrGradeHueCorrection,
      HdrRenodxUpgrade,
      MotionBlurScale,
 +    RrFireflyClamp,
++    LocalBubbleScale,
++    CsmLambda,
  }
  
 -pub const SETTING_COUNT: usize = 203;
-+pub const SETTING_COUNT: usize = 204;
++pub const SETTING_COUNT: usize = 206;
  
  impl SettingId {
      pub const ALL: [SettingId; SETTING_COUNT] = [
-@@ -490,6 +491,7 @@ impl SettingId {
+@@ -490,6 +493,9 @@ impl SettingId {
          SettingId::HdrGradeHueCorrection,
          SettingId::HdrRenodxUpgrade,
          SettingId::MotionBlurScale,
 +        SettingId::RrFireflyClamp,
++        SettingId::LocalBubbleScale,
++        SettingId::CsmLambda,
      ];
  
      pub const fn index(self) -> usize {
-@@ -2993,6 +2995,23 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
+@@ -2993,6 +2999,57 @@ pub const CATALOG: [SettingSpec; SETTING_COUNT] = [
              "Changes apply straight away.",
          ],
      },
@@ -320,6 +469,40 @@ index 4c15e1d..c2bce5c 100644
 +        blurb: [
 +            "Per-pixel HDR soft-knee ceiling on Beer RR reflections.",
 +            "Tames wood/metal white spikes without blur; live.",
++        ],
++    },
++    SettingSpec {
++        id: SettingId::LocalBubbleScale,
++        label: "Local Shadow Bubble",
++        home: Tab::Graphics,
++        advanced: false,
++        when: When::Now,
++        control: Control::Slider,
++        options: &[
++            "Off", "1.25", "1.50", "1.75", "2.00", "2.25", "2.50", "2.75", "3.00", "3.50",
++            "4.00", "4.50", "5.00", "5.50", "6.00",
++        ],
++        default: 0,
++        blurb: [
++            "Scales the sharp close-up local-light shadow bubble radius.",
++            "Higher keeps night shadows crisp farther away; live.",
++        ],
++    },
++    SettingSpec {
++        id: SettingId::CsmLambda,
++        label: "Sun Cascade Lambda",
++        home: Tab::Graphics,
++        advanced: false,
++        when: When::Now,
++        control: Control::Slider,
++        options: &[
++            "Stock", "0.95", "0.90", "0.86", "0.82", "0.78", "0.74", "0.70", "0.65", "0.60",
++            "0.55", "0.50",
++        ],
++        default: 0,
++        blurb: [
++            "Adjusts daytime CSM sun shadow cascade split distribution.",
++            "Lower pushes sharp Cascade 0 farther (recommended: 0.78); live.",
 +        ],
 +    },
  ];

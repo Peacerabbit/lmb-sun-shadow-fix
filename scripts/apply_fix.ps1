@@ -117,6 +117,41 @@ function Set-TomlKey {
     return ($lines -join "`r`n")
 }
 
+function Remove-TomlKey {
+    param(
+        [string]$Text,
+        [string]$Section,
+        [string]$Key
+    )
+    $lines = [System.Collections.Generic.List[string]]::new()
+    foreach ($l in ($Text -split "`r?`n")) { [void]$lines.Add($l) }
+
+    $secHeader = "[$Section]"
+    $secStart = -1
+    $secEnd = $lines.Count
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i].Trim() -eq $secHeader) {
+            $secStart = $i
+            for ($j = $i + 1; $j -lt $lines.Count; $j++) {
+                if ($lines[$j].Trim() -match '^\[.+\]$') {
+                    $secEnd = $j
+                    break
+                }
+            }
+            break
+        }
+    }
+    if ($secStart -eq -1) { return $Text }
+
+    $pattern = "^\s*$([regex]::Escape($Key))\s*="
+    for ($i = $secEnd - 1; $i -gt $secStart; $i--) {
+        if ($lines[$i] -match $pattern) {
+            $lines.RemoveAt($i)
+        }
+    }
+    return ($lines -join "`r`n")
+}
+
 $LmbDir = Find-LmbDir
 if (-not $LmbDir -or -not [System.IO.Directory]::Exists([System.IO.Path]::Combine($LmbDir, 'bin'))) {
     Write-Host "ERROR: Could not find a valid LarpMoreBetter folder (missing 'bin' subfolder)." -ForegroundColor Red
@@ -181,6 +216,8 @@ if (-not [System.IO.File]::Exists($tomlBak)) {
 }
 
 $content = Get-Content -LiteralPath $TomlPath -Raw -Encoding UTF8
+$content = Remove-TomlKey $content 'overrides' 'LARP_OCCLUSION_AVX512'
+$content = Remove-TomlKey $content 'overrides' 'LARP_LOCAL_NO_BUBBLE'
 $content = Set-TomlKey $content 'graphics'  'directional_shadow_quality'  '"high"'
 $content = Set-TomlKey $content 'graphics'  'soft_shadows'                '"low"'
 $content = Set-TomlKey $content 'raw_block' 'rt_directional_shadows'      '"low"'
@@ -190,7 +227,10 @@ $content = Set-TomlKey $content 'overrides' 'LARP_CSM_FULL_FRUSTUM'       '"1"'
 $content = Set-TomlKey $content 'overrides' 'LARP_CSM_LAMBDA'             '"0.78"'
 $content = Set-TomlKey $content 'overrides' 'LARP_CSM_NO_HALFRES'         '"1"'
 $content = Set-TomlKey $content 'overrides' 'LARP_CSM_RES'                '"3072"'
-$content = Set-TomlKey $content 'overrides' 'LARP_OCCLUSION_AVX512'       '"0"'
+$content = Set-TomlKey $content 'overrides' 'LARP_LOCAL_BUBBLE_SCALE'     '"2.50"'
+$content = Set-TomlKey $content 'overrides' 'LARP_LOCAL_NO_DEMOTE'        '"1"'
+$content = Set-TomlKey $content 'overrides' 'LARP_LOCAL_RES'              '"1024"'
+$content = Set-TomlKey $content 'overrides' 'LARP_LOCAL_TIER_BOOST'       '"2.5"'
 $content = Set-TomlKey $content 'overrides' 'LARP_RR_FIREFLY_CLAMP'       '"2.0"'
 
 $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
